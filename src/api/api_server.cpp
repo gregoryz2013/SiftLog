@@ -1,6 +1,7 @@
 #include "api_server.hpp"
 #include "../web_assets.hpp"
 #include "../utils/base64.hpp"
+#include "../search/tdigest.hpp"
 #include <iostream>
 #include <iomanip>
 #include <map>
@@ -19,7 +20,9 @@ ApiServer::ApiServer(std::shared_ptr<LogStorage> storage,
                      std::shared_ptr<EnterpriseUpdater> updater,
                      std::shared_ptr<AuditLedger> audit_ledger,
                      std::vector<std::string> peers,
-                     std::vector<std::string> replicate_to)
+                     std::vector<std::string> replicate_to,
+                     std::shared_ptr<siftlog::security::TenantRbacManager> rbac,
+                     std::shared_ptr<siftlog::cluster::RaftNode> raft)
     : storage_(std::move(storage)),
       alert_manager_(std::move(alert_manager)),
       host_(std::move(host)),
@@ -32,6 +35,8 @@ ApiServer::ApiServer(std::shared_ptr<LogStorage> storage,
       audit_ledger_(std::move(audit_ledger)),
       peers_(std::move(peers)),
       replicate_to_(std::move(replicate_to)),
+      rbac_(std::move(rbac)),
+      raft_(std::move(raft)),
       start_time_(std::chrono::steady_clock::now()) {
     setup_routes();
 }
@@ -79,8 +84,48 @@ void ApiServer::replicate_entries_async(const std::vector<LogEntry>& entries, co
     }).detach();
 }
 
-bool ApiServer::check_auth(const httplib::Request& req, httplib::Response& res) {
-    if (auth_user_.empty()) return true;
+std::string ApiServer::get_tenant(const httplib::Request& req) {
+    if (req.has_header("X-Scope-OrgID")) {
+        std::string t = req.get_header_value("X-Scope-OrgID");
+        if (!t.empty()) return t;
+    }
+    if (req.has_param("tenant")) {
+        std::string t = req.get_param_value("tenant");
+        if (!t.empty()) return t;
+    }
+    return "default";
+}
+
+bool ApiServer::check_auth(const httplib::Request& req, httplib::Response& res,
+                           siftlog::security::Perm perm, std::string_view service) {
+    std::string tenant = get_tenant(req);
+
+    if (rbac_ && rbac_->is_enabled()) {
+        std::string token;
+        if (req.has_header("Authorization")) {
+            std::string auth = req.get_header_value("Authorization");
+            if (auth.rfind("Bearer ", 0) == 0) token = auth.substr(7);
+        } else if (req.has_header("DD-API-KEY")) {
+            token = req.get_header_value("DD-API-KEY");
+        }
+        if (!token.empty()) {
+            if (rbac_->authorize(token, tenant, perm, service)) {
+                return true;
+            }
+            res.status = 403;
+            res.set_content(R"({"error":"forbidden"})", "application/json");
+            return false;
+        }
+    }
+
+    if (auth_user_.empty()) {
+        if (rbac_ && rbac_->is_enabled()) {
+            res.status = 401;
+            res.set_content(R"({"error":"bearer token required"})", "application/json");
+            return false;
+        }
+        return true;
+    }
 
     if (req.has_header("Authorization")) {
         std::string auth = req.get_header_value("Authorization");
@@ -225,6 +270,12 @@ void ApiServer::setup_routes() {
             return;
         }
 
+        std::string req_tenant = get_tenant(req);
+        if (req_tenant != "default") {
+            for (auto& e : entries) {
+                if (e.tenant == "default") e.tenant = req_tenant;
+            }
+        }
         size_t count = entries.size();
         storage_->append_batch(entries);
         replicate_entries_async(entries, req);
@@ -312,6 +363,12 @@ void ApiServer::setup_routes() {
         }
 
         if (!entries.empty()) {
+            std::string req_tenant = get_tenant(req);
+            if (req_tenant != "default") {
+                for (auto& e : entries) {
+                    if (e.tenant == "default") e.tenant = req_tenant;
+                }
+            }
             storage_->append_batch(entries);
             replicate_entries_async(entries, req);
         }
@@ -319,6 +376,47 @@ void ApiServer::setup_routes() {
         // Standard Loki push response is 204 No Content
         res.status = 204;
     });
+
+    // Datadog Logs HTTP API v2 compatibility (/api/v2/logs and /v1/input)
+    auto handle_datadog = [this](const httplib::Request& req, httplib::Response& res) {
+        if (!check_auth(req, res, siftlog::security::Perm::INGEST)) return;
+        res.set_header("Access-Control-Allow-Origin", "*");
+
+        std::vector<LogEntry> entries;
+        std::string req_tenant = get_tenant(req);
+        try {
+            nlohmann::json j = nlohmann::json::parse(req.body);
+            auto push_dd = [&](const nlohmann::json& item) {
+                if (!item.is_object()) return;
+                LogEntry entry = LogEntry::from_json(item);
+                if (item.contains("ddsource") && item["ddsource"].is_string() && entry.service == "default") {
+                    entry.service = item["ddsource"].get<std::string>();
+                }
+                if (entry.tenant == "default") entry.tenant = req_tenant;
+                if (pii_masker_) pii_masker_->mask_entry(entry);
+                alert_manager_->record_log(entry);
+                entries.push_back(std::move(entry));
+            };
+            if (j.is_array()) {
+                for (const auto& item : j) push_dd(item);
+            } else if (j.is_object()) {
+                push_dd(j);
+            }
+        } catch (...) {
+            res.status = 400;
+            res.set_content(R"({"error":"invalid datadog payload"})", "application/json");
+            return;
+        }
+        if (!entries.empty()) {
+            storage_->append_batch(entries);
+            replicate_entries_async(entries, req);
+        }
+        res.status = 202;
+        res.set_content("{}", "application/json");
+    };
+    svr_.Post("/api/v2/logs", handle_datadog);
+    svr_.Post("/v1/input", handle_datadog);
+    svr_.Post(R"(/v1/input/([^/]+))", handle_datadog);
 
     // OpenTelemetry OTLP/HTTP JSON Logs ingestion (/v1/logs)
     svr_.Post("/v1/logs", [this](const httplib::Request& req, httplib::Response& res) {
@@ -483,8 +581,12 @@ void ApiServer::setup_routes() {
         if (req.has_param("start")) params.from_ts = parse_loki_ts_ms(req.get_param_value("start"));
         if (req.has_param("end")) params.to_ts = parse_loki_ts_ms(req.get_param_value("end"));
 
+        bool is_metric_query = false;
         if (req.has_param("query")) {
             std::string lql = req.get_param_value("query");
+            if (lql.find("count_over_time") != std::string::npos || lql.find("rate(") != std::string::npos) {
+                is_metric_query = true;
+            }
             auto extract_label = [&](const std::string& key) -> std::string {
                 for (const std::string& pat : {key + "=\"", key + "=~\"", key + "='"}) {
                     auto p = lql.find(pat);
@@ -523,6 +625,30 @@ void ApiServer::setup_routes() {
                 }
             }
             if (!lql_terms.empty()) params.query = lql_terms;
+        }
+
+        std::string req_tenant = get_tenant(req);
+        if (req_tenant != "default") params.tenant = req_tenant;
+
+        if (is_metric_query) {
+            HistogramResult hist = storage_->get_histogram(params, 60);
+            nlohmann::json vals = nlohmann::json::array();
+            for (const auto& b : hist.buckets) {
+                vals.push_back({static_cast<double>(b.timestamp) / 1000.0, std::to_string(b.total)});
+            }
+            nlohmann::json resp = {
+                {"status", "success"},
+                {"data", {
+                    {"resultType", "matrix"},
+                    {"result", {{
+                        {"metric", {{"service", params.service.empty() ? "all" : params.service}}},
+                        {"values", vals}
+                    }}}
+                }}
+            };
+            res.status = 200;
+            res.set_content(resp.dump(), "application/json");
+            return;
         }
 
         SearchResult sr = storage_->search(params);
@@ -565,6 +691,8 @@ void ApiServer::setup_routes() {
         res.set_header("Cache-Control", "no-cache");
 
         SearchParams params;
+        std::string req_tenant = get_tenant(req);
+        if (req_tenant != "default") params.tenant = req_tenant;
         if (req.has_param("q")) {
             params.query = req.get_param_value("q");
         }
@@ -635,24 +763,66 @@ void ApiServer::setup_routes() {
 
         nlohmann::json aggregations_json = nlohmann::json::array();
         if (qparser.has_pipe()) {
-            std::unordered_map<std::string, size_t> groups;
             const auto& pipe = qparser.pipe();
+            struct AggGroup {
+                size_t count = 0;
+                double sum = 0.0;
+                size_t metric_count = 0;
+                siftlog::query::TDigest digest{100.0};
+            };
+            std::unordered_map<std::string, AggGroup> groups;
+
             for (const auto& log : merged_logs) {
                 std::string k;
                 if (pipe.group_by == "service" || pipe.group_by == "app") k = log.service;
                 else if (pipe.group_by == "level" || pipe.group_by == "lvl") k = log.level;
                 else if (pipe.group_by == "trace_id") k = log.trace_id.empty() ? "(none)" : log.trace_id;
                 else k = log.message;
-                groups[k] += log.repeat_count;
+
+                if (pipe.kind == PipeSpec::Kind::RATE) {
+                    int64_t bucket_ms = (log.timestamp / pipe.rate_window_ms) * pipe.rate_window_ms;
+                    k += " @" + std::to_string(bucket_ms);
+                }
+
+                auto& grp = groups[k];
+                grp.count += log.repeat_count;
+
+                if (!pipe.metric_field.empty()) {
+                    auto val = siftlog::query::extract_numeric_field(log.message, pipe.metric_field);
+                    if (!val && !log.raw_json.empty()) {
+                        val = siftlog::query::extract_numeric_field(log.raw_json, pipe.metric_field);
+                    }
+                    if (val) {
+                        grp.sum += *val;
+                        grp.metric_count++;
+                        grp.digest.add(*val);
+                    }
+                }
             }
-            std::vector<std::pair<std::string, size_t>> sorted(groups.begin(), groups.end());
+
+            std::vector<std::pair<std::string, AggGroup>> sorted;
+            sorted.reserve(groups.size());
+            for (auto& kv : groups) {
+                sorted.emplace_back(kv.first, std::move(kv.second));
+            }
             std::sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) {
-                return a.second > b.second;
+                return a.second.count > b.second.count;
             });
             size_t max_rows = (pipe.kind == PipeSpec::Kind::TOP) ? pipe.top_n : 100;
             if (sorted.size() > max_rows) sorted.resize(max_rows);
-            for (const auto& [k, cnt] : sorted) {
-                aggregations_json.push_back({{"key", k}, {"count", cnt}});
+            for (auto& [k, grp] : sorted) {
+                nlohmann::json row = {{"key", k}, {"count", grp.count}};
+                if (pipe.kind == PipeSpec::Kind::RATE) {
+                    double sec = static_cast<double>(pipe.rate_window_ms) / 1000.0;
+                    row["rate_per_sec"] = std::round((static_cast<double>(grp.count) / sec) * 100.0) / 100.0;
+                }
+                if (grp.metric_count > 0) {
+                    row["avg"] = std::round((grp.sum / static_cast<double>(grp.metric_count)) * 100.0) / 100.0;
+                    row["p50"] = std::round(grp.digest.quantile(0.50) * 100.0) / 100.0;
+                    row["p95"] = std::round(grp.digest.quantile(0.95) * 100.0) / 100.0;
+                    row["p99"] = std::round(grp.digest.quantile(0.99) * 100.0) / 100.0;
+                }
+                aggregations_json.push_back(std::move(row));
             }
             if (merged_logs.size() > requested_limit) {
                 merged_logs.resize(requested_limit);
@@ -672,9 +842,12 @@ void ApiServer::setup_routes() {
             {"logs", logs_json}
         };
         if (qparser.has_pipe()) {
+            std::string pkind = (qparser.pipe().kind == PipeSpec::Kind::TOP) ? "top" :
+                                (qparser.pipe().kind == PipeSpec::Kind::RATE ? "rate" : "stats");
             response["pipe"] = {
-                {"kind", qparser.pipe().kind == PipeSpec::Kind::TOP ? "top" : "stats"},
-                {"group_by", qparser.pipe().group_by}
+                {"kind", pkind},
+                {"group_by", qparser.pipe().group_by},
+                {"metric_field", qparser.pipe().metric_field}
             };
             response["aggregations"] = aggregations_json;
         }
@@ -694,6 +867,8 @@ void ApiServer::setup_routes() {
         res.set_header("Cache-Control", "no-cache");
 
         SearchParams params;
+        std::string req_tenant = get_tenant(req);
+        if (req_tenant != "default") params.tenant = req_tenant;
         if (req.has_param("q")) params.query = req.get_param_value("q");
         if (req.has_param("service")) params.service = req.get_param_value("service");
         if (req.has_param("level")) params.level = LogEntry::normalize_level(req.get_param_value("level"));
@@ -812,7 +987,8 @@ void ApiServer::setup_routes() {
         if (req.has_param("from")) { try { from_ts = std::stoll(req.get_param_value("from")); } catch (...) {} }
         if (req.has_param("to")) { try { to_ts = std::stoll(req.get_param_value("to")); } catch (...) {} }
 
-        AnalyticsResult ar = storage_->get_analytics(from_ts, to_ts);
+        std::string req_tenant = get_tenant(req);
+        AnalyticsResult ar = storage_->get_analytics(from_ts, to_ts, req_tenant == "default" ? "" : req_tenant);
         std::unordered_map<std::string, size_t> svc_totals = ar.service_totals;
         std::unordered_map<std::string, size_t> lvl_totals = ar.level_totals;
         std::unordered_map<std::string, size_t> err_map;
@@ -990,23 +1166,11 @@ void ApiServer::setup_routes() {
         res.set_content(resp.dump(), "application/json");
     });
 
-    // Enterprise: Audit Log
+    // Audit Log (open to all users)
     svr_.Get("/api/v1/enterprise/audit", [this](const httplib::Request& req, httplib::Response& res) {
-        if (!check_auth(req, res)) return;
+        if (!check_auth(req, res, siftlog::security::Perm::AUDIT)) return;
         res.set_header("Access-Control-Allow-Origin", "*");
         res.set_header("Cache-Control", "no-cache");
-
-        if (!license_.has_feature("audit_ledger")) {
-            nlohmann::json locked = {
-                {"status", "LOCKED"},
-                {"tier_required", "enterprise"},
-                {"audit_events", nlohmann::json::array()},
-                {"message", "Audit ledger requires an Enterprise license."}
-            };
-            res.status = 200;
-            res.set_content(locked.dump(), "application/json");
-            return;
-        }
 
         nlohmann::json arr = nlohmann::json::array();
         if (audit_ledger_) {
@@ -1018,23 +1182,11 @@ void ApiServer::setup_routes() {
         res.set_content(nlohmann::json{{"audit_events", arr}}.dump(), "application/json");
     });
 
-    // Enterprise: Root Cause Analysis (RCA) Incident API
+    // Root Cause Analysis (RCA) Incident API (open to all users)
     svr_.Get("/api/v1/enterprise/incident/rca", [this](const httplib::Request& req, httplib::Response& res) {
-        if (!check_auth(req, res)) return;
+        if (!check_auth(req, res, siftlog::security::Perm::READ)) return;
         res.set_header("Access-Control-Allow-Origin", "*");
         res.set_header("Cache-Control", "no-cache");
-
-        if (!license_.has_feature("rca")) {
-            nlohmann::json locked = {
-                {"status", "LOCKED"},
-                {"has_incident", false},
-                {"tier_required", "business"},
-                {"message", "Root Cause Analysis (RCA) requires a Business or Enterprise license."}
-            };
-            res.status = 200;
-            res.set_content(locked.dump(), "application/json");
-            return;
-        }
 
         IncidentAnalysis incident;
         if (storage_->get_rca_engine()) {
@@ -1045,9 +1197,64 @@ void ApiServer::setup_routes() {
         res.set_content(incident.to_json().dump(), "application/json");
     });
 
-    // Distributed Trace Stitching & Waterfall API
+    // Export NDJSON API (Zero Data Lock-in)
+    svr_.Get("/api/v1/export", [this](const httplib::Request& req, httplib::Response& res) {
+        if (!check_auth(req, res, siftlog::security::Perm::READ)) return;
+        res.set_header("Access-Control-Allow-Origin", "*");
+        std::ostringstream oss;
+        storage_->export_ndjson(oss, get_tenant(req) == "default" ? "" : get_tenant(req));
+        res.status = 200;
+        res.set_content(oss.str(), "application/x-ndjson");
+    });
+
+    // Raft Consensus Status & RPC Endpoints
+    svr_.Get("/api/v1/cluster/status", [this](const httplib::Request& req, httplib::Response& res) {
+        if (!check_auth(req, res, siftlog::security::Perm::READ)) return;
+        res.set_header("Access-Control-Allow-Origin", "*");
+        nlohmann::json resp = raft_ ? raft_->status() : nlohmann::json{{"role", "LEADER"}, {"peers_count", peers_.size()}};
+        res.status = 200;
+        res.set_content(resp.dump(), "application/json");
+    });
+
+    svr_.Post("/internal/raft/vote", [this](const httplib::Request& req, httplib::Response& res) {
+        if (!raft_) { res.status = 404; return; }
+        try {
+            auto j = nlohmann::json::parse(req.body);
+            auto resp = raft_->on_request_vote(
+                j.value("term", uint64_t(0)),
+                j.value("candidate_id", uint32_t(0)),
+                j.value("last_log_index", uint64_t(0)),
+                j.value("last_log_term", uint64_t(0)));
+            res.status = 200;
+            res.set_content(resp.dump(), "application/json");
+        } catch (...) { res.status = 400; }
+    });
+
+    svr_.Post("/internal/raft/append", [this](const httplib::Request& req, httplib::Response& res) {
+        if (!raft_) { res.status = 404; return; }
+        try {
+            auto j = nlohmann::json::parse(req.body);
+            std::vector<siftlog::cluster::RaftLogEntry> ents;
+            if (j.contains("entries") && j["entries"].is_array()) {
+                for (const auto& e : j["entries"]) {
+                    ents.push_back({e.value("term", uint64_t(0)), e.value("index", uint64_t(0)), e.value("command", "")});
+                }
+            }
+            auto resp = raft_->on_append_entries(
+                j.value("term", uint64_t(0)),
+                j.value("leader_id", uint32_t(0)),
+                j.value("prev_log_index", uint64_t(0)),
+                j.value("prev_log_term", uint64_t(0)),
+                j.value("leader_commit", uint64_t(0)),
+                ents);
+            res.status = 200;
+            res.set_content(resp.dump(), "application/json");
+        } catch (...) { res.status = 400; }
+    });
+
+    // Distributed Trace Stitching & Waterfall API (open to all users)
     svr_.Get("/api/v1/trace", [this](const httplib::Request& req, httplib::Response& res) {
-        if (!check_auth(req, res)) return;
+        if (!check_auth(req, res, siftlog::security::Perm::TRACE)) return;
         res.set_header("Access-Control-Allow-Origin", "*");
         res.set_header("Cache-Control", "no-cache");
 
@@ -1058,21 +1265,8 @@ void ApiServer::setup_routes() {
         }
 
         std::string trace_id = req.get_param_value("trace_id");
-
-        if (!license_.has_feature("waterfall")) {
-            nlohmann::json locked = {
-                {"error", "feature_locked"},
-                {"trace_id", trace_id},
-                {"tier_required", "business"},
-                {"spans_count", 0},
-                {"spans", nlohmann::json::array()},
-                {"message", "Trace waterfall requires a Business or Enterprise license. Filter by trace_id in Community."}
-            };
-            res.status = 200;
-            res.set_content(locked.dump(), "application/json");
-            return;
-        }
-        std::vector<LogEntry> logs = storage_->get_trace(trace_id);
+        std::string req_tenant = get_tenant(req);
+        std::vector<LogEntry> logs = storage_->get_trace(trace_id, req_tenant == "default" ? "" : req_tenant);
 
         if (!req.has_param("local") && !peers_.empty()) {
             std::string qs = req.target;

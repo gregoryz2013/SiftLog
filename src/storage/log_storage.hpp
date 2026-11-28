@@ -2,6 +2,8 @@
 
 #include "log_entry.hpp"
 #include "chunk_meta.hpp"
+#include "columnar_format.hpp"
+#include "index/roaring_index.hpp"
 #include "search/query_parser.hpp"
 #include "storage/s3_client.hpp"
 #include "enterprise/noise_filter.hpp"
@@ -22,6 +24,7 @@ struct SearchParams {
     std::string service;
     std::string level;
     std::string query;
+    std::string tenant;
     int64_t from_ts = 0;
     int64_t to_ts = 0;
     size_t limit = 100;
@@ -95,11 +98,12 @@ public:
     void append_batch(const std::vector<LogEntry>& entries);
     SearchResult search(const SearchParams& params);
     HistogramResult get_histogram(const SearchParams& params, int64_t step_seconds = 0);
-    std::vector<LogEntry> get_trace(const std::string& trace_id);
+    std::vector<LogEntry> get_trace(const std::string& trace_id, const std::string& tenant = "");
     std::shared_ptr<NoiseFilter> get_noise_filter() const { return noise_filter_; }
     std::shared_ptr<RcaEngine> get_rca_engine() const { return rca_engine_; }
     StorageStats get_stats();
-    AnalyticsResult get_analytics(int64_t from_ts = 0, int64_t to_ts = 0);
+    AnalyticsResult get_analytics(int64_t from_ts = 0, int64_t to_ts = 0, const std::string& tenant = "");
+    void export_ndjson(std::ostream& out, const std::string& tenant = "");
     void flush();
     void enforce_retention();
     void stop();
@@ -133,6 +137,7 @@ private:
 
     std::mutex metadata_mutex_;
     std::vector<ChunkMeta> chunks_;
+    siftlog::index::HighCardinalityIndex trace_index_;
     std::unordered_set<std::string> known_services_;
     std::atomic<size_t> total_logs_ingested_{0};
     std::atomic<size_t> total_compressed_bytes_{0};

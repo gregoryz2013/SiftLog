@@ -256,6 +256,42 @@ def main():
         assert "aggregations" in pipe_data and len(pipe_data["aggregations"]) >= 1
         print("PASS: ReDoS-safe linear PII masker (100KB), wildcard filter, and | stats pipe")
 
+        # Test TDigest Quantile Pipe (avg/p50/p95/p99), Datadog v2 API, Multi-Tenancy isolation, Export & Raft status
+        lat_logs = [{"service": "lat-svc", "level": "INFO", "message": f"Request ok latency={10 + i * 5}.5ms"} for i in range(20)]
+        status, _ = http_post_json("/api/v1/logs", lat_logs)
+        assert status == 200
+        status, res = http_get("/api/v1/search?q=" + urllib.parse.quote("service:lat-svc | stats avg(latency), p95(latency), p99(latency) by service"))
+        assert status == 200
+        q_res = json.loads(res)
+        assert len(q_res.get("aggregations", [])) == 1 and q_res["aggregations"][0]["p95"] >= 90.0
+        print("PASS: TDigest quantile pipeline (avg, p50, p95, p99)")
+
+        # Datadog v2 logs ingestion
+        status, _ = http_post_json("/api/v2/logs", [{"ddsource": "dd-checkout", "level": "WARN", "message": "DD warning event"}])
+        assert status == 202
+        status, res = http_get("/api/v1/search?service=dd-checkout")
+        assert status == 200 and json.loads(res)["total_matched"] == 1
+        print("PASS: Datadog Logs HTTP API v2 (/api/v2/logs)")
+
+        # Multi-Tenancy strict isolation via X-Scope-OrgID
+        req_ta = urllib.request.Request(f"{BASE_URL}/api/v1/logs",
+            data=json.dumps([{"service": "iso-svc", "level": "INFO", "message": "secret-alpha-data"}]).encode(),
+            headers={"Content-Type": "application/json", "X-Scope-OrgID": "tenant-alpha"})
+        with urllib.request.urlopen(req_ta, timeout=5) as r:
+            assert r.status == 200
+        status, res_tb = http_get("/api/v1/search?q=secret-alpha-data&tenant=tenant-beta")
+        assert status == 200 and json.loads(res_tb)["total_matched"] == 0, "Tenant isolation leaked!"
+        status, res_ta = http_get("/api/v1/search?q=secret-alpha-data&tenant=tenant-alpha")
+        assert status == 200 and json.loads(res_ta)["total_matched"] == 1
+        print("PASS: Strict multi-tenancy isolation (X-Scope-OrgID / tenant)")
+
+        # Export NDJSON & Raft Cluster Status
+        status, exp_body = http_get("/api/v1/export")
+        assert status == 200 and b"secret-alpha-data" in exp_body
+        status, raft_body = http_get("/api/v1/cluster/status")
+        assert status == 200 and json.loads(raft_body)["role"] == "LEADER"
+        print("PASS: Columnar .slc NDJSON export (/api/v1/export) and Raft status (/api/v1/cluster/status)")
+
         # Test Bloom-filter chunk skipping (non-existent token must skip all chunks without Zstd decompression)
         status, res = http_get("/api/v1/search?q=nonexistent_bloom_token_xyz987654")
         assert status == 200

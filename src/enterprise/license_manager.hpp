@@ -20,24 +20,9 @@ struct EnterpriseLicense {
         return now < expires_ms;
     }
 
-    bool has_feature(std::string_view feature) const noexcept {
-        // Community/Preview mode: all core observability features enabled out of the box.
-        if (!is_active()) {
-            return feature == "finops_dedup" || feature == "rca" || feature == "waterfall" || feature == "audit_ledger";
-        }
-        std::string p = plan;
-        for (auto& c : p) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-
-        if (feature == "finops_dedup") {
-            return p == "pro" || p == "business" || p == "enterprise" || p.find("ultimate") != std::string::npos;
-        }
-        if (feature == "rca" || feature == "waterfall") {
-            return p == "business" || p == "enterprise" || p.find("ultimate") != std::string::npos;
-        }
-        if (feature == "audit_ledger" || feature == "updater") {
-            return p == "enterprise" || p.find("ultimate") != std::string::npos;
-        }
-        return false;
+    bool has_feature(std::string_view /*feature*/) const noexcept {
+        // All capabilities are unlocked in the core open-source edition
+        return true;
     }
 };
 

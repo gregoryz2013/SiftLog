@@ -75,13 +75,16 @@ void LogStorage::append_batch(const std::vector<LogEntry>& entries) {
     if (processed.empty()) return;
 
     {
+        std::string wal_buf;
+        wal_buf.reserve(processed.size() * 192);
+        for (const auto& e : processed) {
+            wal_buf.append(e.to_json().dump());
+            wal_buf.push_back('\n');
+        }
         std::lock_guard<std::mutex> lock(queue_mutex_);
         std::ofstream wal(wal_path_, std::ios::app | std::ios::binary);
         if (wal.is_open()) {
-            for (const auto& e : processed) {
-                wal << e.to_json().dump() << '\n';
-            }
-            wal.flush();
+            wal.write(wal_buf.data(), static_cast<std::streamsize>(wal_buf.size()));
         }
         current_batch_.insert(current_batch_.end(), processed.begin(), processed.end());
         total_logs_ingested_.fetch_add(processed.size(), std::memory_order_relaxed);
@@ -219,48 +222,29 @@ void LogStorage::flush_batch_to_disk(const std::vector<LogEntry>& batch, const s
     int64_t max_ts = batch.front().timestamp;
     std::unordered_set<std::string> services;
     std::unordered_set<std::string> levels;
+    std::unordered_set<std::string> tenants;
     std::unordered_map<std::string, size_t> service_counts;
     std::unordered_map<std::string, size_t> level_counts;
+    std::vector<std::string> trace_ids_for_idx;
     BloomFilter bloom;
-
-    std::string uncompressed_data;
-    uncompressed_data.reserve(batch.size() * 128);
 
     for (const auto& log : batch) {
         min_ts = std::min(min_ts, log.timestamp);
         max_ts = std::max(max_ts, log.timestamp);
         services.insert(log.service);
         levels.insert(log.level);
+        tenants.insert(log.tenant.empty() ? "default" : log.tenant);
         service_counts[log.service] += log.repeat_count;
         level_counts[log.level] += log.repeat_count;
         bloom.add_token(log.service);
         if (!log.trace_id.empty()) {
             bloom.add_token(log.trace_id);
+            trace_ids_for_idx.push_back(log.trace_id);
         }
         bloom.add_text(log.message);
         if (!log.raw_json.empty()) {
             bloom.add_text(log.raw_json);
         }
-
-        nlohmann::json item = log.to_json();
-        uncompressed_data.append(item.dump());
-        uncompressed_data.push_back('\n');
-    }
-
-    size_t uncompressed_size = uncompressed_data.size();
-    size_t max_compressed_size = ZSTD_compressBound(uncompressed_size);
-    std::vector<char> compressed_data(max_compressed_size);
-
-    size_t compressed_size = ZSTD_compress(
-        compressed_data.data(), max_compressed_size,
-        uncompressed_data.data(), uncompressed_size,
-        3
-    );
-
-    if (ZSTD_isError(compressed_size)) {
-        std::cerr << "[storage] zstd compression error: "
-                  << ZSTD_getErrorName(compressed_size) << std::endl;
-        return;
     }
 
     std::string date_dir_name = get_date_string(max_ts);
@@ -269,31 +253,15 @@ void LogStorage::flush_batch_to_disk(const std::vector<LogEntry>& batch, const s
 
     int64_t now_ts = LogEntry::now_ms();
     std::string chunk_id = "chunk_" + std::to_string(now_ts) + "_" + std::to_string(min_ts);
-    fs::path chunk_path = target_dir / (chunk_id + ".zst");
-    fs::path chunk_tmp_path = target_dir / (chunk_id + ".zst.tmp");
+    fs::path chunk_path = target_dir / (chunk_id + ".slc");
     fs::path meta_path = target_dir / (chunk_id + ".meta");
     fs::path meta_tmp_path = target_dir / (chunk_id + ".meta.tmp");
 
-    {
-        std::ofstream zst_file(chunk_tmp_path, std::ios::binary);
-        if (!zst_file) {
-            std::cerr << "[storage] failed to open chunk file for writing: " << chunk_tmp_path << std::endl;
-            return;
-        }
-        zst_file.write(compressed_data.data(), static_cast<std::streamsize>(compressed_size));
-        zst_file.flush();
-        if (!zst_file) {
-            std::cerr << "[storage] failed to write chunk data: " << chunk_tmp_path << std::endl;
-            return;
-        }
-    }
-    {
-        std::error_code ec;
-        fs::rename(chunk_tmp_path, chunk_path, ec);
-        if (ec) {
-            std::cerr << "[storage] failed to commit chunk file: " << ec.message() << std::endl;
-            return;
-        }
+    size_t uncompressed_size = 0;
+    size_t compressed_size = 0;
+    if (!siftlog::columnar::ColumnarFile::write_atomic(chunk_path, batch, uncompressed_size, compressed_size)) {
+        std::cerr << "[storage] failed to write columnar chunk: " << chunk_path << std::endl;
+        return;
     }
 
     ChunkMeta meta;
@@ -305,6 +273,7 @@ void LogStorage::flush_batch_to_disk(const std::vector<LogEntry>& batch, const s
     meta.count = batch.size();
     meta.services = std::move(services);
     meta.levels = std::move(levels);
+    meta.tenants = std::move(tenants);
     meta.service_counts = std::move(service_counts);
     meta.level_counts = std::move(level_counts);
     meta.uncompressed_bytes = uncompressed_size;
@@ -341,13 +310,17 @@ void LogStorage::flush_batch_to_disk(const std::vector<LogEntry>& batch, const s
         for (const auto& s : meta.services) {
             known_services_.insert(s);
         }
+        uint32_t c_idx = static_cast<uint32_t>(chunks_.size());
+        for (const auto& tid : trace_ids_for_idx) {
+            trace_index_.index_token(tid, c_idx);
+        }
         chunks_.push_back(std::move(meta));
     }
 
     if (s3_client_ && s3_client_->is_enabled()) {
-        std::string remote_zst = date_dir_name + "/" + chunk_id + ".zst";
+        std::string remote_slc = date_dir_name + "/" + chunk_id + ".slc";
         std::string remote_meta = date_dir_name + "/" + chunk_id + ".meta";
-        s3_client_->upload_file_async(chunk_path.string(), remote_zst);
+        s3_client_->upload_file_async(chunk_path.string(), remote_slc);
         s3_client_->upload_file_async(meta_path.string(), remote_meta);
     }
 }
@@ -406,9 +379,12 @@ void LogStorage::load_existing_chunks() {
                     ChunkMeta meta = ChunkMeta::from_json(j, entry.path().string());
 
                     if (!fs::exists(meta.chunk_file_path)) {
-                        fs::path alt = entry.path().parent_path() / (meta.id + ".zst");
-                        if (fs::exists(alt)) {
-                            meta.chunk_file_path = alt.string();
+                        fs::path alt_slc = entry.path().parent_path() / (meta.id + ".slc");
+                        fs::path alt_zst = entry.path().parent_path() / (meta.id + ".zst");
+                        if (fs::exists(alt_slc)) {
+                            meta.chunk_file_path = alt_slc.string();
+                        } else if (fs::exists(alt_zst)) {
+                            meta.chunk_file_path = alt_zst.string();
                         } else {
                             continue;
                         }
@@ -437,6 +413,7 @@ void LogStorage::load_existing_chunks() {
 bool LogStorage::matches_filter(const LogEntry& log, const SearchParams& params, const LogSqlParser* parser) {
     if (params.from_ts > 0 && log.timestamp < params.from_ts) return false;
     if (params.to_ts > 0 && log.timestamp > params.to_ts) return false;
+    if (!params.tenant.empty() && params.tenant != "*" && log.tenant != params.tenant) return false;
     if (!params.service.empty() && log.service != params.service) return false;
     if (!params.level.empty() && log.level != params.level) return false;
     if (parser) {
@@ -491,6 +468,35 @@ std::vector<LogEntry> LogStorage::search_chunk_file(const ChunkMeta& meta, const
         for (const auto& entry : *cached) {
             if (matches_filter(entry, params, parser)) {
                 matches.push_back(entry);
+            }
+        }
+        return matches;
+    }
+
+    // Columnar (.slc) path with Projection Pushdown + cache population
+    if (meta.chunk_file_path.size() >= 4 &&
+        meta.chunk_file_path.compare(meta.chunk_file_path.size() - 4, 4, ".slc") == 0) {
+        bool should_cache = (cache_budget_bytes_ > 0 && meta.uncompressed_bytes * 2 <= cache_budget_bytes_);
+        uint32_t col_mask = siftlog::columnar::COL_ALL;
+        if (!should_cache && (!parser || parser->required_terms().empty())) {
+            // Projection pushdown when cache is bypassed and no text scan is needed
+            col_mask = siftlog::columnar::COL_TIMESTAMP | siftlog::columnar::COL_SERVICE |
+                       siftlog::columnar::COL_LEVEL | siftlog::columnar::COL_REPEAT |
+                       siftlog::columnar::COL_TENANT;
+            if (parser && parser->has_pipe() && !parser->pipe().metric_field.empty()) {
+                col_mask |= siftlog::columnar::COL_MESSAGE | siftlog::columnar::COL_RAW_JSON;
+            }
+        }
+
+        std::vector<LogEntry> rows;
+        if (siftlog::columnar::ColumnarFile::read_projected(meta.chunk_file_path, col_mask, rows)) {
+            for (const auto& entry : rows) {
+                if (matches_filter(entry, params, parser)) {
+                    matches.push_back(entry);
+                }
+            }
+            if (should_cache && col_mask == siftlog::columnar::COL_ALL && !rows.empty()) {
+                put_cached_chunk(meta.id, std::make_shared<const std::vector<LogEntry>>(std::move(rows)), meta.uncompressed_bytes * 2);
             }
         }
         return matches;
@@ -595,10 +601,27 @@ SearchResult LogStorage::search(const SearchParams& params) {
     {
         std::lock_guard<std::mutex> lock(metadata_mutex_);
         result.total_scanned_chunks = chunks_.size();
-        for (const auto& ch : chunks_) {
-            if (!ch.can_skip(params.from_ts, params.to_ts, params.service, params.level) &&
-                !ch.can_skip_terms(req_terms)) {
-                candidate_chunks.push_back(ch);
+        // Fast O(1) RoaringBitmap lookup if query contains an exact indexed trace_id token
+        bool used_roaring = false;
+        if (req_terms.size() == 1) {
+            if (const auto* bm = trace_index_.lookup(req_terms[0])) {
+                used_roaring = true;
+                for (uint32_t idx : bm->to_vector()) {
+                    if (idx < chunks_.size()) {
+                        const auto& ch = chunks_[idx];
+                        if (!ch.can_skip(params.from_ts, params.to_ts, params.service, params.level, params.tenant)) {
+                            candidate_chunks.push_back(ch);
+                        }
+                    }
+                }
+            }
+        }
+        if (!used_roaring) {
+            for (const auto& ch : chunks_) {
+                if (!ch.can_skip(params.from_ts, params.to_ts, params.service, params.level, params.tenant) &&
+                    !ch.can_skip_terms(req_terms)) {
+                    candidate_chunks.push_back(ch);
+                }
             }
         }
     }
@@ -731,7 +754,7 @@ HistogramResult LogStorage::get_histogram(const SearchParams& params, int64_t st
     {
         std::lock_guard<std::mutex> lock(metadata_mutex_);
         for (const auto& ch : chunks_) {
-            if (!ch.can_skip(from_ts, to_ts, params.service, params.level) &&
+            if (!ch.can_skip(from_ts, to_ts, params.service, params.level, params.tenant) &&
                 !ch.can_skip_terms(req_terms)) {
                 candidate_chunks.push_back(ch);
             }
@@ -775,7 +798,7 @@ StorageStats LogStorage::get_stats() {
     return stats;
 }
 
-AnalyticsResult LogStorage::get_analytics(int64_t from_ts, int64_t to_ts) {
+AnalyticsResult LogStorage::get_analytics(int64_t from_ts, int64_t to_ts, const std::string& tenant) {
     auto start_time = std::chrono::steady_clock::now();
     AnalyticsResult res;
     std::vector<ChunkMeta> error_chunks;
@@ -785,6 +808,7 @@ AnalyticsResult LogStorage::get_analytics(int64_t from_ts, int64_t to_ts) {
         for (const auto& ch : chunks_) {
             if (from_ts > 0 && ch.max_ts < from_ts) continue;
             if (to_ts > 0 && ch.min_ts > to_ts) continue;
+            if (!tenant.empty() && tenant != "*" && !ch.tenants.empty() && !ch.tenants.count(tenant)) continue;
 
             if (!ch.service_counts.empty()) {
                 for (const auto& [svc, cnt] : ch.service_counts) {
@@ -859,7 +883,7 @@ AnalyticsResult LogStorage::get_analytics(int64_t from_ts, int64_t to_ts) {
     return res;
 }
 
-std::vector<LogEntry> LogStorage::get_trace(const std::string& trace_id) {
+std::vector<LogEntry> LogStorage::get_trace(const std::string& trace_id, const std::string& tenant) {
     if (trace_id.empty()) return {};
 
     std::vector<LogEntry> matched;
@@ -868,6 +892,7 @@ std::vector<LogEntry> LogStorage::get_trace(const std::string& trace_id) {
     {
         std::lock_guard<std::mutex> lock(queue_mutex_);
         for (const auto& log : current_batch_) {
+            if (!tenant.empty() && tenant != "*" && log.tenant != tenant) continue;
             if (log.trace_id == trace_id ||
                 log.message.find(trace_id) != std::string::npos ||
                 log.raw_json.find(trace_id) != std::string::npos) {
@@ -876,46 +901,35 @@ std::vector<LogEntry> LogStorage::get_trace(const std::string& trace_id) {
         }
     }
 
-    // 2. Scan chunk files on disk
-    std::vector<ChunkMeta> chunks_copy;
+    // 2. Use RoaringBitmap High-Cardinality Index + Bloom fallback for candidate chunks
+    std::vector<ChunkMeta> candidate_chunks;
     {
         std::lock_guard<std::mutex> lock(metadata_mutex_);
-        chunks_copy = chunks_;
+        if (const auto* bm = trace_index_.lookup(trace_id)) {
+            for (uint32_t idx : bm->to_vector()) {
+                if (idx < chunks_.size()) {
+                    const auto& ch = chunks_[idx];
+                    if (!tenant.empty() && tenant != "*" && !ch.tenants.empty() && !ch.tenants.count(tenant)) continue;
+                    candidate_chunks.push_back(ch);
+                }
+            }
+        } else {
+            for (const auto& ch : chunks_) {
+                if (!tenant.empty() && tenant != "*" && !ch.tenants.empty() && !ch.tenants.count(tenant)) continue;
+                if (ch.has_bloom && !ch.bloom.might_contain_text(trace_id)) continue;
+                candidate_chunks.push_back(ch);
+            }
+        }
     }
 
-    for (const auto& chunk : chunks_copy) {
-        if (chunk.has_bloom && !chunk.bloom.might_contain_text(trace_id)) {
-            continue;
-        }
-        std::ifstream file(chunk.chunk_file_path, std::ios::binary);
-        if (!file.is_open()) continue;
-
-        std::vector<char> compressed(chunk.compressed_bytes);
-        file.read(compressed.data(), chunk.compressed_bytes);
-
-        std::string uncompressed(chunk.uncompressed_bytes, '\0');
-        size_t ret = ZSTD_decompress(&uncompressed[0], chunk.uncompressed_bytes,
-                                     compressed.data(), chunk.compressed_bytes);
-        if (ZSTD_isError(ret)) continue;
-
-        // Fast rejection: check if trace_id exists in uncompressed chunk string
-        if (uncompressed.find(trace_id) == std::string::npos) {
-            continue;
-        }
-
-        std::stringstream ss(uncompressed);
-        std::string line;
-        while (std::getline(ss, line)) {
-            if (line.empty()) continue;
-            try {
-                auto j = nlohmann::json::parse(line);
-                LogEntry entry = LogEntry::from_json(j);
-                if (entry.trace_id == trace_id ||
-                    entry.message.find(trace_id) != std::string::npos ||
-                    entry.raw_json.find(trace_id) != std::string::npos) {
-                    matched.push_back(std::move(entry));
-                }
-            } catch (...) {}
+    SearchParams trc_params;
+    trc_params.tenant = tenant;
+    trc_params.query = "\"" + trace_id + "\"";
+    LogSqlParser trc_parser(trc_params.query);
+    for (const auto& ch : candidate_chunks) {
+        auto rows = search_chunk_file(ch, trc_params, &trc_parser);
+        for (auto& r : rows) {
+            matched.push_back(std::move(r));
         }
     }
 
@@ -925,4 +939,25 @@ std::vector<LogEntry> LogStorage::get_trace(const std::string& trace_id) {
     });
 
     return matched;
+}
+
+void LogStorage::export_ndjson(std::ostream& out, const std::string& tenant) {
+    std::vector<ChunkMeta> chunks_copy;
+    {
+        std::lock_guard<std::mutex> lock(metadata_mutex_);
+        chunks_copy = chunks_;
+    }
+    SearchParams p;
+    p.tenant = tenant;
+    for (const auto& ch : chunks_copy) {
+        if (!tenant.empty() && tenant != "*" && !ch.tenants.empty() && !ch.tenants.count(tenant)) continue;
+        for (const auto& entry : search_chunk_file(ch, p, nullptr)) {
+            out << entry.to_json().dump() << '\n';
+        }
+    }
+    std::lock_guard<std::mutex> qlock(queue_mutex_);
+    for (const auto& entry : current_batch_) {
+        if (!tenant.empty() && tenant != "*" && entry.tenant != tenant) continue;
+        out << entry.to_json().dump() << '\n';
+    }
 }

@@ -14,6 +14,7 @@ struct LogEntry {
     std::string message;
     std::string raw_json;
     std::string trace_id;
+    std::string tenant = "default";
     size_t repeat_count = 1;
 
     static int64_t now_ms() noexcept {
@@ -136,9 +137,13 @@ struct LogEntry {
             entry.trace_id = j["correlation_id"].get<std::string>();
         }
 
-        // 6. Repeat count extraction
+        // 6. Repeat count & tenant extraction
         if (j.contains("repeat_count") && j["repeat_count"].is_number_integer()) {
             entry.repeat_count = j["repeat_count"].get<size_t>();
+        }
+        if (j.contains("tenant") && j["tenant"].is_string()) {
+            entry.tenant = j["tenant"].get<std::string>();
+            if (entry.tenant.empty()) entry.tenant = "default";
         }
 
         entry.raw_json = j.dump();
@@ -156,6 +161,9 @@ struct LogEntry {
         };
         if (!trace_id.empty()) {
             j["trace_id"] = trace_id;
+        }
+        if (tenant != "default" && !tenant.empty()) {
+            j["tenant"] = tenant;
         }
         return j;
     }

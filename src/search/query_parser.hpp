@@ -22,9 +22,11 @@ struct QueryToken {
 };
 
 struct PipeSpec {
-    enum class Kind { NONE, STATS_COUNT, TOP };
+    enum class Kind { NONE, STATS_COUNT, TOP, RATE };
     Kind kind = Kind::NONE;
     std::string group_by = "service";
+    std::string metric_field; // e.g. "latency" in `stats avg(latency), p95(latency) by service`
+    int64_t rate_window_ms = 60000;
     size_t top_n = 10;
 };
 

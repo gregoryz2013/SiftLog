@@ -3,6 +3,9 @@
 #include "alerting/alert_manager.hpp"
 #include "api/api_server.hpp"
 #include "security/pii_masker.hpp"
+#include "security/tenant_rbac.hpp"
+#include "cluster/raft_node.hpp"
+#include "ingest/syslog_server.hpp"
 #include "enterprise/license_manager.hpp"
 #include "enterprise/updater.hpp"
 #include "enterprise/audit_ledger.hpp"
@@ -49,6 +52,10 @@ int main(int argc, char* argv[]) {
     std::string alert_webhook = get_env("SIFTLOG_ALERT_WEBHOOK", "");
     std::string peers_str = get_env("SIFTLOG_PEERS", "");
     std::string replicate_str = get_env("SIFTLOG_REPLICATE_TO", "");
+    std::string rbac_file = get_env("SIFTLOG_RBAC_FILE", "");
+    int syslog_port = 0;
+    uint32_t node_id = 1;
+    bool export_ndjson_mode = false;
     size_t error_threshold = 10;
     int retention_days = 0;
     size_t cache_mb = 256;
@@ -98,6 +105,16 @@ int main(int argc, char* argv[]) {
         if (!c_env.empty()) cache_mb = std::stoull(c_env);
     } catch (...) {}
 
+    try {
+        std::string sp_env = get_env("SIFTLOG_SYSLOG_PORT", "");
+        if (!sp_env.empty()) syslog_port = std::stoi(sp_env);
+    } catch (...) {}
+
+    try {
+        std::string nid_env = get_env("SIFTLOG_NODE_ID", "");
+        if (!nid_env.empty()) node_id = static_cast<uint32_t>(std::stoul(nid_env));
+    } catch (...) {}
+
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
         if (arg == "--host" && i + 1 < argc) {
@@ -116,6 +133,14 @@ int main(int argc, char* argv[]) {
             peers_str = argv[++i];
         } else if (arg == "--replicate-to" && i + 1 < argc) {
             replicate_str = argv[++i];
+        } else if (arg == "--rbac-file" && i + 1 < argc) {
+            rbac_file = argv[++i];
+        } else if (arg == "--syslog-port" && i + 1 < argc) {
+            syslog_port = std::stoi(argv[++i]);
+        } else if (arg == "--node-id" && i + 1 < argc) {
+            node_id = static_cast<uint32_t>(std::stoul(argv[++i]));
+        } else if (arg == "--export-ndjson") {
+            export_ndjson_mode = true;
         } else if (arg == "--error-threshold" && i + 1 < argc) {
             error_threshold = std::stoull(argv[++i]);
         } else if (arg == "--retention-days" && i + 1 < argc) {
@@ -178,13 +203,24 @@ int main(int argc, char* argv[]) {
                       << "  --alert-webhook <url>        Webhook URL for error spike alerts (Slack, Discord, Alertmanager)\n"
                       << "  --peers <urls>               Comma-separated peer node URLs for distributed cluster search\n"
                       << "  --replicate-to <urls>        Comma-separated replica node URLs for async write replication\n"
+                      << "  --node-id <id>               Raft cluster node ID (default: 1)\n"
+                      << "  --syslog-port <port>         Enable UDP Syslog receiver (RFC 3164/5424) on port\n"
+                      << "  --rbac-file <path>           JSON RBAC token & tenant isolation config file\n"
+                      << "  --export-ndjson              Export all stored .slc/.zst logs to stdout as NDJSON and exit\n"
                       << "  --error-threshold <n>        Error spike threshold per 60s window (default: 10)\n"
                       << "  --help, -h                   Show this help message\n";
             return 0;
         }
     }
 
-    std::cout << "[siftlog] version 0.5.0" << std::endl;
+    if (export_ndjson_mode) {
+        auto storage = std::make_shared<LogStorage>(data_dir, 20000, std::chrono::milliseconds(2000), 0, nullptr, nullptr, nullptr, 0);
+        storage->export_ndjson(std::cout);
+        storage->stop();
+        return 0;
+    }
+
+    std::cout << "[siftlog] version 0.6.0 (columnar + roaring + raft)" << std::endl;
     std::cout << "[siftlog] host: " << host << ", port: " << port << std::endl;
     std::cout << "[siftlog] data_dir: " << data_dir << std::endl;
     if (retention_days > 0) {
@@ -219,19 +255,38 @@ int main(int argc, char* argv[]) {
     auto storage = std::make_shared<LogStorage>(data_dir, 20000, std::chrono::milliseconds(2000), retention_days, s3_client, noise_filter, rca_engine, cache_mb);
     auto alert_manager = std::make_shared<AlertManager>(tg_token, tg_chat_id, error_threshold, 60, 60, alert_webhook);
     auto pii_masker = std::make_shared<PiiMasker>(mask_pii);
-    auto updater = std::make_shared<EnterpriseUpdater>("0.5.0", update_url);
+    auto updater = std::make_shared<EnterpriseUpdater>("0.6.0", update_url);
     auto audit_ledger = std::make_shared<AuditLedger>(audit_log_path);
     auto peers = split_csv(peers_str);
     auto replicate_to = split_csv(replicate_str);
+    auto rbac = std::make_shared<siftlog::security::TenantRbacManager>();
+    if (!rbac_file.empty()) {
+        if (rbac->load_file(rbac_file)) {
+            std::cout << "[siftlog] rbac & multi-tenancy: enabled (" << rbac_file << ")" << std::endl;
+        } else {
+            std::cerr << "[siftlog] failed to load rbac file: " << rbac_file << std::endl;
+        }
+    }
+    auto raft = std::make_shared<siftlog::cluster::RaftNode>(node_id, peers);
     if (!peers.empty()) {
-        std::cout << "[siftlog] cluster peers: " << peers.size() << " node(s)" << std::endl;
+        std::cout << "[siftlog] cluster peers: " << peers.size() << " node(s), raft node_id=" << node_id << std::endl;
     }
     if (!replicate_to.empty()) {
         std::cout << "[siftlog] replication targets: " << replicate_to.size() << " node(s)" << std::endl;
     }
-    auto server = std::make_shared<ApiServer>(storage, alert_manager, host, port, auth_user, auth_password, pii_masker, license, updater, audit_ledger, std::move(peers), std::move(replicate_to));
+    std::unique_ptr<SyslogServer> syslog_server;
+    if (syslog_port > 0) {
+        syslog_server = std::make_unique<SyslogServer>(syslog_port, [&](LogEntry entry) {
+            if (pii_masker) pii_masker->mask_entry(entry);
+            alert_manager->record_log(entry);
+            storage->append(entry);
+        });
+        syslog_server->start();
+    }
+    auto server = std::make_shared<ApiServer>(storage, alert_manager, host, port, auth_user, auth_password, pii_masker, license, updater, audit_ledger, std::move(peers), std::move(replicate_to), rbac, raft);
 
     g_shutdown_handler = [&]() {
+        if (syslog_server) syslog_server->stop();
         server->stop();
         storage->stop();
     };
@@ -240,6 +295,7 @@ int main(int argc, char* argv[]) {
     std::signal(SIGTERM, signal_handler);
 
     server->start();
+    if (syslog_server) syslog_server->stop();
     storage->stop();
     return 0;
 }

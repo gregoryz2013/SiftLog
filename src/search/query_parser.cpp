@@ -50,10 +50,36 @@ void LogSqlParser::parse_pipe(std::string_view pipe_str) {
     if (parts[0] == "stats") {
         pipe_.kind = PipeSpec::Kind::STATS_COUNT;
         pipe_.group_by = "service";
-        for (size_t idx = 1; idx + 1 < parts.size(); ++idx) {
-            if (parts[idx] == "by") {
+        for (size_t idx = 1; idx < parts.size(); ++idx) {
+            const auto& tok = parts[idx];
+            if (tok == "by" && idx + 1 < parts.size()) {
                 pipe_.group_by = parts[idx + 1];
                 break;
+            }
+            // Parse avg(field), p50(field), p95(field), p99(field), quantile(0.95, field)
+            auto lp = tok.find('(');
+            auto rp = tok.find(')');
+            if (lp != std::string::npos && rp != std::string::npos && rp > lp + 1) {
+                std::string inner = tok.substr(lp + 1, rp - lp - 1);
+                auto comma = inner.find(',');
+                if (comma != std::string::npos) inner = inner.substr(comma + 1);
+                while (!inner.empty() && (inner.front() == ' ' || inner.front() == ',')) inner.erase(inner.begin());
+                if (!inner.empty() && inner != ")") pipe_.metric_field = inner;
+            }
+        }
+    } else if (parts[0] == "rate") {
+        pipe_.kind = PipeSpec::Kind::RATE;
+        pipe_.group_by = "service";
+        pipe_.rate_window_ms = 60000;
+        for (size_t idx = 1; idx < parts.size(); ++idx) {
+            if (parts[idx] == "by" && idx + 1 < parts.size()) {
+                pipe_.group_by = parts[idx + 1];
+                break;
+            }
+            if (parts[idx].back() == 's' && parts[idx].size() >= 2) {
+                try { pipe_.rate_window_ms = std::max<int64_t>(1000, std::stoll(parts[idx]) * 1000LL); } catch (...) {}
+            } else if (parts[idx].back() == 'm' && parts[idx].size() >= 2) {
+                try { pipe_.rate_window_ms = std::max<int64_t>(60000, std::stoll(parts[idx]) * 60000LL); } catch (...) {}
             }
         }
     } else if (parts[0] == "top") {
@@ -155,34 +181,78 @@ void LogSqlParser::tokenize(std::string_view query_str) {
 bool LogSqlParser::matches(const LogEntry& entry) const {
     if (tokens_.empty()) return true;
 
-    std::string lower_msg = to_lower(entry.message);
-    std::string lower_raw = to_lower(entry.raw_json);
-    std::string lower_svc = to_lower(entry.service);
-    std::string lower_lvl = to_lower(entry.level);
+    auto ascii_lower = [](char c) noexcept -> char {
+        return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+    };
+    auto ci_contains = [&](std::string_view hay, std::string_view lower_needle) noexcept -> bool {
+        if (lower_needle.empty()) return true;
+        if (hay.size() < lower_needle.size()) return false;
+        const size_t limit = hay.size() - lower_needle.size();
+        const char first = lower_needle[0];
+        for (size_t i = 0; i <= limit; ++i) {
+            if (ascii_lower(hay[i]) == first) {
+                bool ok = true;
+                for (size_t j = 1; j < lower_needle.size(); ++j) {
+                    if (ascii_lower(hay[i + j]) != lower_needle[j]) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (ok) return true;
+            }
+        }
+        return false;
+    };
+    auto ci_equals = [&](std::string_view hay, std::string_view lower_needle) noexcept -> bool {
+        if (hay.size() != lower_needle.size()) return false;
+        for (size_t i = 0; i < hay.size(); ++i) {
+            if (ascii_lower(hay[i]) != lower_needle[i]) return false;
+        }
+        return true;
+    };
+    auto ci_wildcard = [&](std::string_view text, std::string_view lower_pat) noexcept -> bool {
+        size_t ti = 0, pi = 0, star = std::string_view::npos, match_ti = 0;
+        while (ti < text.size()) {
+            if (pi < lower_pat.size() && (lower_pat[pi] == ascii_lower(text[ti]) || lower_pat[pi] == '?')) {
+                ++ti; ++pi;
+            } else if (pi < lower_pat.size() && lower_pat[pi] == '*') {
+                star = pi++; match_ti = ti;
+            } else if (star != std::string_view::npos) {
+                pi = star + 1; ti = ++match_ti;
+            } else {
+                return false;
+            }
+        }
+        while (pi < lower_pat.size() && lower_pat[pi] == '*') ++pi;
+        return pi == lower_pat.size();
+    };
 
     auto eval_token = [&](const QueryToken& t) -> bool {
         if (t.type == TokenType::FIELD_FILTER) {
             if (t.field == "service" || t.field == "app") {
                 if (t.value.find('*') != std::string::npos || t.value.find('?') != std::string::npos) {
-                    return wildcard_match(lower_svc, t.value);
+                    return ci_wildcard(entry.service, t.value);
                 }
-                return lower_svc == t.value || lower_svc.find(t.value) != std::string::npos;
+                return ci_equals(entry.service, t.value) || ci_contains(entry.service, t.value);
             }
             if (t.field == "level" || t.field == "lvl") {
-                return lower_lvl == t.value;
+                return ci_equals(entry.level, t.value);
             }
-            // Generic field search in raw json or message
+            if (t.field == "trace_id" || t.field == "traceid") {
+                return ci_equals(entry.trace_id, t.value) || ci_contains(entry.trace_id, t.value);
+            }
+            if (ci_contains(entry.message, t.value)) return true;
             std::string needle = "\"" + t.field + "\":\"" + t.value + "\"";
+            if (ci_contains(entry.raw_json, needle)) return true;
             std::string needle_num = "\"" + t.field + "\":" + t.value;
-            return lower_raw.find(needle) != std::string::npos ||
-                   lower_raw.find(needle_num) != std::string::npos ||
-                   lower_msg.find(t.value) != std::string::npos;
+            return ci_contains(entry.raw_json, needle_num);
         }
         if (t.type == TokenType::STRING) {
             if (t.value.find('*') != std::string::npos || t.value.find('?') != std::string::npos) {
-                return wildcard_match(lower_msg, t.value) || wildcard_match(lower_raw, t.value);
+                return ci_wildcard(entry.message, t.value) || ci_wildcard(entry.raw_json, t.value);
             }
-            return lower_msg.find(t.value) != std::string::npos || lower_raw.find(t.value) != std::string::npos;
+            if (!entry.trace_id.empty() && ci_equals(entry.trace_id, t.value)) return true;
+            return ci_contains(entry.message, t.value) || ci_contains(entry.raw_json, t.value);
         }
         return true;
     };

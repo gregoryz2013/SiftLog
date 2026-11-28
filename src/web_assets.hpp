@@ -890,7 +890,7 @@ static const std::string_view INDEX_HTML = R"SIFTLOG_HTML(
         <span style="font-family:var(--mono); font-size:0.8rem;">[||]</span>
       </button>
       <span class="brand">SIFTLOG</span>
-      <span class="tag">v0.5.0</span>
+      <span class="tag">v0.6.0</span>
       <span class="tag tag-plan" id="plan-badge" style="display:none;"></span>
     </div>
 
@@ -929,7 +929,7 @@ static const std::string_view INDEX_HTML = R"SIFTLOG_HTML(
     <!-- Header Actions -->
     <div class="header-right">
       <button class="btn btn-secondary" onclick="openAnalyticsModal()" title="Cluster Analytics &amp; Top Errors">Analytics</button>
-      <button class="btn btn-secondary" id="audit-btn" onclick="openAuditModal()" title="Audit Trail" style="display:none; font-family:var(--mono); font-size:0.68rem;">Audit</button>
+      <button class="btn btn-secondary" id="audit-btn" onclick="openAuditModal()" title="SHA-256 Hash-Chained Audit Trail" style="font-family:var(--mono); font-size:0.68rem;">Audit</button>
       <button class="btn-live" id="live-btn" onclick="toggleLiveTail()" title="Toggle real-time stream (s)">Live: OFF</button>
       <button class="btn btn-secondary" onclick="exportData('json')" title="Export matching logs as JSON">JSON</button>
       <button class="btn btn-secondary" onclick="exportData('csv')" title="Export matching logs as CSV">CSV</button>
@@ -1749,6 +1749,9 @@ static const std::string_view INDEX_HTML = R"SIFTLOG_HTML(
         let aggHtml = '';
         data.aggregations.forEach((agg) => {
           const pct = Math.round((agg.count / maxCnt) * 100);
+          let extra = '';
+          if (agg.p95 !== undefined) extra += ` avg=${agg.avg} p50=${agg.p50} p95=${agg.p95} p99=${agg.p99}`;
+          if (agg.rate_per_sec !== undefined) extra += ` rate=${agg.rate_per_sec}/s`;
           aggHtml += `
             <tr class="log-row">
               <td class="cell-caret"></td>
@@ -1756,8 +1759,11 @@ static const std::string_view INDEX_HTML = R"SIFTLOG_HTML(
               <td class="cell-lvl"><span class="badge badge-INFO">${escapeHtml(grpField.toUpperCase())}</span></td>
               <td class="cell-svc" style="color:#fff;">${escapeHtml(agg.key)}</td>
               <td class="cell-msg">
-                <div style="background:var(--bg); border:1px solid var(--border); height:10px; border-radius:2px; overflow:hidden; margin-top:4px; max-width:420px;">
-                  <div style="background:var(--accent); height:100%; width:${pct}%;"></div>
+                <div style="display:flex; align-items:center; gap:0.75rem;">
+                  <div style="background:var(--bg); border:1px solid var(--border); height:10px; border-radius:2px; overflow:hidden; width:260px; flex-shrink:0;">
+                    <div style="background:var(--accent); height:100%; width:${pct}%;"></div>
+                  </div>
+                  ${extra ? `<span style="color:var(--color-success); font-size:0.7rem;">${escapeHtml(extra)}</span>` : ''}
                 </div>
               </td>
             </tr>
@@ -1990,7 +1996,7 @@ static const std::string_view INDEX_HTML = R"SIFTLOG_HTML(
             statEl.innerHTML = `<span style="color:#10b981;">Active</span> (exp: ${exp})`;
           }
           if (featEl) featEl.innerHTML = featText;
-          if (auditBtn) auditBtn.style.display = (lic.features && lic.features.audit_ledger) ? 'inline-block' : 'none';
+          if (auditBtn) auditBtn.style.display = 'inline-block';
         } else {
           if (planBadge) {
             planBadge.style.display = 'none';
@@ -2001,8 +2007,8 @@ static const std::string_view INDEX_HTML = R"SIFTLOG_HTML(
           }
           if (custEl) custEl.innerText = 'Community Edition';
           if (statEl) statEl.innerText = 'License: Apache 2.0';
-          if (featEl) featEl.innerHTML = 'Zstd &bull; LogSQL &bull; PII Masking';
-          if (auditBtn) auditBtn.style.display = 'none';
+          if (featEl) featEl.innerHTML = 'Zstd &bull; Query &bull; PII Masking';
+          if (auditBtn) auditBtn.style.display = 'inline-block';
         }
       } catch (e) {}
     }

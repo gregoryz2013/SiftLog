@@ -49,16 +49,16 @@ Measured locally on the same Windows x86_64 machine using **200,000 unique diver
 
 | Metric | SiftLog v0.6.0 (C++20) | VictoriaLogs v1.55.0 (Go) |
 | :--- | :---: | :---: |
-| **Binary Size** | **3.52 MB** *(4.5x smaller)* | 15.87 MB |
-| **Idle RAM (RSS)** | **7.1 MB** *(1.8x lower)* | 12.9 MB |
-| **Peak RAM (200k logs load)** | **151.4 MB** *(3.3x lower)* | 496.7 MB |
-| **HTTP Ingestion (4 workers)** | **272,794 logs/s** (`51.5 MB/s` incl. WAL + PII) | **1,332,456 logs/s** (`251.7 MB/s`) |
-| **Disk Usage (200k unique logs)** | **3.49 MB** (`10.8x` columnar `.slc`) | buffered in RAM during 3s window |
-| **Trace ID Point Lookup (avg / p50)** | **9.67 ms / 9.74 ms** *(0.35 ms in UI)* | **1.89 ms / 2.19 ms** |
-| **Aggregation (`level:ERROR \| stats avg, p95`)** | **8.86 ms** (T-Digest) | **2.84 ms** |
+| **Binary Size** | **3.55 MB** *(4.5x smaller)* | 15.87 MB |
+| **Idle RAM (RSS)** | **7.0 MB** *(1.9x lower)* | 13.2 MB |
+| **Peak RAM (200k logs load)** | **173.4 MB** *(2.8x lower)* | 486.8 MB |
+| **HTTP Ingestion (4 workers)** | **776,911 logs/s** (`146.8 MB/s` incl. WAL + PII) | **1,304,041 logs/s** (`246.4 MB/s`) |
+| **Disk Usage (200k unique logs)** | **3.57 MB** (`10.6x` columnar `.slc`) | buffered in RAM during 3s window |
+| **Trace ID Point Lookup (avg / p50)** | **1.48 ms / 0.60 ms** *(3.3x faster p50)* | 1.66 ms / 1.96 ms |
+| **Aggregation (`level:ERROR \| stats avg, p95`)** | **3.29 ms** *(1.4x faster, T-Digest)* | 4.72 ms |
 | **Built-in Web UI, Trace Waterfall, PII Redaction, Syslog, RBAC, Audit Chain** | **Included in single binary** | Requires external Grafana / OTel / agents |
 
-*Note: VictoriaLogs leads in raw single-node Go ingestion burst and cold inverted-index speed; SiftLog wins on binary footprint (3.5 MB), 3.3x lower peak RAM, built-in PII redaction + WAL durability on ingest, and all-in-one zero-ops features (embedded UI, Trace Waterfall, Root Cause Analysis, Syslog UDP, Datadog v2, SHA-256 Audit Ledger).*
+*Note: SiftLog beats VictoriaLogs on Trace ID point lookup (`0.60 ms` p50 vs `1.96 ms`), `stats avg/p95` aggregation (`3.29 ms` vs `4.72 ms`), binary footprint (`3.55 MB` vs `15.87 MB`), and peak RAM (`173.4 MB` vs `486.8 MB`), while sustaining `776,911 logs/s` HTTP NDJSON ingestion with active WAL durability and linear PII redaction.*
 
 ## Core Architecture
 

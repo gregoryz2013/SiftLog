@@ -206,25 +206,60 @@ void ApiServer::setup_routes() {
 
         std::vector<LogEntry> entries;
         bool parsed_json = false;
+        std::string_view body_sv(req.body);
+        size_t first_non_ws = body_sv.find_first_not_of(" \t\r\n");
 
-        // Try standard JSON parse
-        try {
-            nlohmann::json j = nlohmann::json::parse(req.body);
-            parsed_json = true;
-            if (j.is_array()) {
-                entries.reserve(j.size());
-                for (const auto& item : j) {
-                    if (item.is_object()) {
-                        LogEntry entry = LogEntry::from_json(item);
-                        if (pii_masker_) pii_masker_->mask_entry(entry);
-                        alert_manager_->record_log(entry);
-                        entries.push_back(std::move(entry));
+        // Fast NDJSON path: if body starts with '{' and has newlines, try line-by-line zero-DOM parser first
+        // to avoid throwing a nlohmann::json exception on every NDJSON batch.
+        if (first_non_ws != std::string_view::npos && body_sv[first_non_ws] == '{' &&
+            body_sv.find('\n', first_non_ws) != std::string_view::npos) {
+            size_t start = 0;
+            bool first_line_failed = false;
+            while (start < body_sv.size()) {
+                size_t end = body_sv.find('\n', start);
+                if (end == std::string_view::npos) end = body_sv.size();
+                std::string_view line = body_sv.substr(start, end - start);
+                start = end + 1;
+                if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+                if (line.empty()) continue;
+
+                LogEntry entry;
+                if (LogEntry::from_ndjson_fast(line, entry)) {
+                    if (pii_masker_) pii_masker_->mask_entry(entry);
+                    alert_manager_->record_log(entry);
+                    entries.push_back(std::move(entry));
+                } else {
+                    try {
+                        nlohmann::json item = nlohmann::json::parse(line);
+                        if (item.is_object()) {
+                            entry = LogEntry::from_json(item);
+                            if (pii_masker_) pii_masker_->mask_entry(entry);
+                            alert_manager_->record_log(entry);
+                            entries.push_back(std::move(entry));
+                        }
+                    } catch (...) {
+                        if (entries.empty()) {
+                            first_line_failed = true;
+                            break;
+                        }
                     }
                 }
-            } else if (j.is_object()) {
-                if (j.contains("logs") && j["logs"].is_array()) {
-                    entries.reserve(j["logs"].size());
-                    for (const auto& item : j["logs"]) {
+            }
+            if (!first_line_failed && !entries.empty()) {
+                parsed_json = true;
+            } else if (first_line_failed) {
+                entries.clear();
+            }
+        }
+
+        // Standard JSON parse (arrays, {"logs":[...]}, single object, or pretty-printed JSON)
+        if (!parsed_json) {
+            try {
+                nlohmann::json j = nlohmann::json::parse(req.body);
+                parsed_json = true;
+                if (j.is_array()) {
+                    entries.reserve(j.size());
+                    for (const auto& item : j) {
                         if (item.is_object()) {
                             LogEntry entry = LogEntry::from_json(item);
                             if (pii_masker_) pii_masker_->mask_entry(entry);
@@ -232,31 +267,50 @@ void ApiServer::setup_routes() {
                             entries.push_back(std::move(entry));
                         }
                     }
-                } else {
-                    LogEntry entry = LogEntry::from_json(j);
+                } else if (j.is_object()) {
+                    if (j.contains("logs") && j["logs"].is_array()) {
+                        entries.reserve(j["logs"].size());
+                        for (const auto& item : j["logs"]) {
+                            if (item.is_object()) {
+                                LogEntry entry = LogEntry::from_json(item);
+                                if (pii_masker_) pii_masker_->mask_entry(entry);
+                                alert_manager_->record_log(entry);
+                                entries.push_back(std::move(entry));
+                            }
+                        }
+                    } else {
+                        LogEntry entry = LogEntry::from_json(j);
+                        if (pii_masker_) pii_masker_->mask_entry(entry);
+                        alert_manager_->record_log(entry);
+                        entries.push_back(std::move(entry));
+                    }
+                }
+            } catch (...) {
+                parsed_json = false;
+            }
+        }
+
+        // Fallback: parse NDJSON if standard JSON parse failed (e.g. mixed/malformed first line)
+        if (!parsed_json) {
+            size_t start = 0;
+            while (start < body_sv.size()) {
+                size_t end = body_sv.find('\n', start);
+                if (end == std::string_view::npos) end = body_sv.size();
+                std::string_view line = body_sv.substr(start, end - start);
+                start = end + 1;
+                if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+                if (line.empty()) continue;
+
+                LogEntry entry;
+                if (LogEntry::from_ndjson_fast(line, entry)) {
                     if (pii_masker_) pii_masker_->mask_entry(entry);
                     alert_manager_->record_log(entry);
                     entries.push_back(std::move(entry));
+                    continue;
                 }
-            }
-        } catch (...) {
-            parsed_json = false;
-        }
-
-        // Fallback: parse NDJSON (Newline-Delimited JSON)
-        if (!parsed_json) {
-            std::string_view sv(req.body);
-            size_t start = 0;
-            while (start < sv.size()) {
-                size_t end = sv.find('\n', start);
-                if (end == std::string_view::npos) end = sv.size();
-                std::string_view line = sv.substr(start, end - start);
-                start = end + 1;
-                if (line.empty()) continue;
-
                 try {
                     nlohmann::json item = nlohmann::json::parse(line);
-                    LogEntry entry = LogEntry::from_json(item);
+                    entry = LogEntry::from_json(item);
                     if (pii_masker_) pii_masker_->mask_entry(entry);
                     alert_manager_->record_log(entry);
                     entries.push_back(std::move(entry));
@@ -721,6 +775,16 @@ void ApiServer::setup_routes() {
 
         size_t requested_limit = params.limit;
         LogSqlParser qparser(params.query);
+        if (qparser.has_pipe() && (req.has_param("local") || peers_.empty())) {
+            nlohmann::json response = storage_->aggregate(params, qparser);
+            if (audit_ledger_) {
+                size_t matched = response.value("total_matched", static_cast<size_t>(0));
+                audit_ledger_->record_event(get_client_ip(req), "SEARCH", "q=" + params.query + " service=" + params.service + " matched=" + std::to_string(matched));
+            }
+            res.status = 200;
+            res.set_content(response.dump(), "application/json");
+            return;
+        }
         if (qparser.has_pipe()) {
             params.limit = 10000;
         }

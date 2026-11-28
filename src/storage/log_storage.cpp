@@ -1,4 +1,5 @@
 #include "log_storage.hpp"
+#include "search/tdigest.hpp"
 #include <zstd.h>
 #include <filesystem>
 #include <fstream>
@@ -8,8 +9,21 @@
 #include <ctime>
 #include <future>
 #include <algorithm>
+#include <cmath>
+#include <cctype>
 
 namespace fs = std::filesystem;
+
+namespace {
+inline uint64_t fnv1a_lower(std::string_view s) {
+    uint64_t h = 14695981039346656037ULL;
+    for (unsigned char c : s) {
+        h ^= static_cast<uint64_t>(std::tolower(c));
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+} // namespace
 
 LogStorage::LogStorage(std::string data_dir,
                        size_t max_batch_size,
@@ -54,6 +68,10 @@ void LogStorage::stop() {
             flusher_thread_.join();
         }
         flush();
+        std::lock_guard<std::mutex> lock(queue_mutex_);
+        if (wal_stream_.is_open()) {
+            wal_stream_.close();
+        }
     }
 }
 
@@ -74,25 +92,51 @@ void LogStorage::append_batch(const std::vector<LogEntry>& entries) {
 
     if (processed.empty()) return;
 
+    std::vector<std::string> batch_services;
+    batch_services.reserve(8);
     {
         std::string wal_buf;
         wal_buf.reserve(processed.size() * 192);
+        std::unordered_set<std::string_view> seen_svc_set;
         for (const auto& e : processed) {
-            wal_buf.append(e.to_json().dump());
+            if (!e.raw_json.empty() && e.repeat_count == 1 && e.tenant == "default") {
+                wal_buf.append(e.raw_json);
+            } else {
+                wal_buf.append(e.to_json().dump());
+            }
             wal_buf.push_back('\n');
+            if (batch_services.size() < 16) {
+                bool seen = false;
+                for (const auto& s : batch_services) {
+                    if (s == e.service) { seen = true; break; }
+                }
+                if (!seen) batch_services.push_back(e.service);
+            } else {
+                if (seen_svc_set.empty()) {
+                    for (const auto& s : batch_services) seen_svc_set.insert(s);
+                }
+                if (seen_svc_set.insert(e.service).second) {
+                    batch_services.push_back(e.service);
+                }
+            }
         }
+        size_t batch_count = processed.size();
         std::lock_guard<std::mutex> lock(queue_mutex_);
-        std::ofstream wal(wal_path_, std::ios::app | std::ios::binary);
-        if (wal.is_open()) {
-            wal.write(wal_buf.data(), static_cast<std::streamsize>(wal_buf.size()));
+        if (!wal_stream_.is_open()) {
+            wal_stream_.open(wal_path_, std::ios::app | std::ios::binary);
         }
-        current_batch_.insert(current_batch_.end(), processed.begin(), processed.end());
-        total_logs_ingested_.fetch_add(processed.size(), std::memory_order_relaxed);
+        if (wal_stream_.is_open()) {
+            wal_stream_.write(wal_buf.data(), static_cast<std::streamsize>(wal_buf.size()));
+        }
+        current_batch_.insert(current_batch_.end(),
+                              std::make_move_iterator(processed.begin()),
+                              std::make_move_iterator(processed.end()));
+        total_logs_ingested_.fetch_add(batch_count, std::memory_order_relaxed);
     }
     {
         std::lock_guard<std::mutex> meta_lock(metadata_mutex_);
-        for (const auto& e : processed) {
-            known_services_.insert(e.service);
+        for (auto& s : batch_services) {
+            known_services_.insert(std::move(s));
         }
     }
     if (current_batch_.size() >= max_batch_size_) {
@@ -107,6 +151,9 @@ void LogStorage::flush() {
         std::lock_guard<std::mutex> lock(queue_mutex_);
         if (!current_batch_.empty()) {
             batch_to_flush.swap(current_batch_);
+            if (wal_stream_.is_open()) {
+                wal_stream_.close();
+            }
             std::error_code ec;
             if (fs::exists(wal_path_, ec)) {
                 fs::rename(wal_path_, wal_flushing_path_, ec);
@@ -178,6 +225,9 @@ void LogStorage::background_flusher() {
 
             if (!current_batch_.empty()) {
                 batch_to_flush.swap(current_batch_);
+                if (wal_stream_.is_open()) {
+                    wal_stream_.close();
+                }
                 std::error_code ec;
                 if (fs::exists(wal_path_, ec)) {
                     fs::rename(wal_path_, wal_flushing_path_, ec);
@@ -299,8 +349,7 @@ void LogStorage::flush_batch_to_disk(const std::vector<LogEntry>& batch, const s
     }
 
     if (cache_budget_bytes_ > 0 && uncompressed_size * 2 <= cache_budget_bytes_) {
-        auto cached_vec = std::make_shared<std::vector<LogEntry>>(batch);
-        put_cached_chunk(chunk_id, std::move(cached_vec), uncompressed_size * 2);
+        put_cached_chunk(chunk_id, build_cached_chunk_data(batch), uncompressed_size * 2);
     }
 
     {
@@ -422,16 +471,32 @@ bool LogStorage::matches_filter(const LogEntry& log, const SearchParams& params,
     return true;
 }
 
-std::shared_ptr<const std::vector<LogEntry>> LogStorage::get_cached_chunk(const std::string& chunk_id) {
+std::shared_ptr<const LogStorage::CachedChunkData> LogStorage::build_cached_chunk_data(std::vector<LogEntry> entries) {
+    auto data = std::make_shared<CachedChunkData>();
+    data->entries = std::move(entries);
+    data->trace_rows.reserve(data->entries.size() / 2 + 16);
+    for (uint32_t i = 0; i < static_cast<uint32_t>(data->entries.size()); ++i) {
+        const auto& e = data->entries[i];
+        if (!e.trace_id.empty()) {
+            data->trace_rows[fnv1a_lower(e.trace_id)].push_back(i);
+        }
+        if (e.level == "ERROR" || e.level == "FATAL") {
+            data->error_rows.push_back(i);
+        }
+    }
+    return data;
+}
+
+std::shared_ptr<const LogStorage::CachedChunkData> LogStorage::get_cached_chunk(const std::string& chunk_id) {
     if (cache_budget_bytes_ == 0) return nullptr;
     std::lock_guard<std::mutex> lock(cache_mutex_);
     auto it = cache_map_.find(chunk_id);
     if (it == cache_map_.end()) return nullptr;
     cache_lru_.splice(cache_lru_.begin(), cache_lru_, it->second);
-    return it->second->entries;
+    return it->second->data;
 }
 
-void LogStorage::put_cached_chunk(const std::string& chunk_id, std::shared_ptr<const std::vector<LogEntry>> entries, size_t approx_bytes) {
+void LogStorage::put_cached_chunk(const std::string& chunk_id, std::shared_ptr<const CachedChunkData> data, size_t approx_bytes) {
     if (cache_budget_bytes_ == 0 || approx_bytes > cache_budget_bytes_) return;
     std::lock_guard<std::mutex> lock(cache_mutex_);
     auto existing = cache_map_.find(chunk_id);
@@ -446,7 +511,7 @@ void LogStorage::put_cached_chunk(const std::string& chunk_id, std::shared_ptr<c
         cache_map_.erase(back.id);
         cache_lru_.pop_back();
     }
-    cache_lru_.push_front(CachedChunk{chunk_id, std::move(entries), approx_bytes});
+    cache_lru_.push_front(CachedChunk{chunk_id, std::move(data), approx_bytes});
     cache_map_[chunk_id] = cache_lru_.begin();
     cache_used_bytes_ += approx_bytes;
 }
@@ -465,7 +530,35 @@ std::vector<LogEntry> LogStorage::search_chunk_file(const ChunkMeta& meta, const
 
     // Fast path: serve directly from hot in-memory LRU cache (zero disk I/O, zero Zstd, zero JSON parse)
     if (auto cached = get_cached_chunk(meta.id)) {
-        for (const auto& entry : *cached) {
+        if (parser) {
+            auto req_terms = parser->required_terms();
+            if (req_terms.size() == 1 && !cached->trace_rows.empty()) {
+                bool is_trace_query = (params.query.find("trace_id:") != std::string::npos) ||
+                                      (params.query.find("trace:") != std::string::npos);
+                auto it = cached->trace_rows.find(fnv1a_lower(req_terms[0]));
+                if (it != cached->trace_rows.end()) {
+                    for (uint32_t row_idx : it->second) {
+                        const auto& entry = cached->entries[row_idx];
+                        if (matches_filter(entry, params, parser)) {
+                            matches.push_back(entry);
+                        }
+                    }
+                    return matches;
+                } else if (is_trace_query) {
+                    return matches;
+                }
+            }
+        }
+        if (params.level == "ERROR") {
+            for (uint32_t row_idx : cached->error_rows) {
+                const auto& entry = cached->entries[row_idx];
+                if (matches_filter(entry, params, parser)) {
+                    matches.push_back(entry);
+                }
+            }
+            return matches;
+        }
+        for (const auto& entry : cached->entries) {
             if (matches_filter(entry, params, parser)) {
                 matches.push_back(entry);
             }
@@ -496,7 +589,7 @@ std::vector<LogEntry> LogStorage::search_chunk_file(const ChunkMeta& meta, const
                 }
             }
             if (should_cache && col_mask == siftlog::columnar::COL_ALL && !rows.empty()) {
-                put_cached_chunk(meta.id, std::make_shared<const std::vector<LogEntry>>(std::move(rows)), meta.uncompressed_bytes * 2);
+                put_cached_chunk(meta.id, build_cached_chunk_data(std::move(rows)), meta.uncompressed_bytes * 2);
             }
         }
         return matches;
@@ -580,7 +673,7 @@ std::vector<LogEntry> LogStorage::search_chunk_file(const ChunkMeta& meta, const
     }
 
     if (should_cache && !parsed_all.empty()) {
-        put_cached_chunk(meta.id, std::make_shared<const std::vector<LogEntry>>(std::move(parsed_all)), d_size * 2);
+        put_cached_chunk(meta.id, build_cached_chunk_data(std::move(parsed_all)), d_size * 2);
     }
 
     return matches;
@@ -703,6 +796,165 @@ SearchResult LogStorage::search(const SearchParams& params) {
     result.duration_ms = std::chrono::duration<double, std::milli>(end_time - start_time).count();
 
     return result;
+}
+
+nlohmann::json LogStorage::aggregate(const SearchParams& params, const LogSqlParser& parser) {
+    auto start_time = std::chrono::steady_clock::now();
+    const auto& pipe = parser.pipe();
+    std::vector<std::string> req_terms = parser.required_terms();
+
+    std::vector<ChunkMeta> candidate_chunks;
+    size_t total_scanned = 0;
+    {
+        std::lock_guard<std::mutex> lock(metadata_mutex_);
+        total_scanned = chunks_.size();
+        for (const auto& ch : chunks_) {
+            if (!ch.can_skip(params.from_ts, params.to_ts, params.service, params.level, params.tenant) &&
+                !ch.can_skip_terms(req_terms)) {
+                candidate_chunks.push_back(ch);
+            }
+        }
+    }
+
+    struct AggGroup {
+        size_t count = 0;
+        double sum = 0.0;
+        size_t metric_count = 0;
+        siftlog::query::TDigest digest{100.0};
+    };
+    std::unordered_map<std::string, AggGroup> groups;
+    size_t total_matched = 0;
+
+    auto accumulate_entry = [&](const LogEntry& log) {
+        total_matched += log.repeat_count;
+
+        std::string k;
+        if (pipe.group_by == "service" || pipe.group_by == "app") k = log.service;
+        else if (pipe.group_by == "level" || pipe.group_by == "lvl") k = log.level;
+        else if (pipe.group_by == "trace_id") k = log.trace_id.empty() ? "(none)" : log.trace_id;
+        else k = log.message;
+
+        if (pipe.kind == PipeSpec::Kind::RATE) {
+            int64_t bucket_ms = (log.timestamp / pipe.rate_window_ms) * pipe.rate_window_ms;
+            k += " @" + std::to_string(bucket_ms);
+        }
+
+        auto& grp = groups[k];
+        grp.count += log.repeat_count;
+
+        if (!pipe.metric_field.empty()) {
+            auto val = siftlog::query::extract_numeric_field(log.message, pipe.metric_field);
+            if (!val && !log.raw_json.empty()) {
+                val = siftlog::query::extract_numeric_field(log.raw_json, pipe.metric_field);
+            }
+            if (val) {
+                grp.sum += *val;
+                grp.metric_count++;
+                grp.digest.add(*val);
+            }
+        }
+    };
+
+    {
+        std::lock_guard<std::mutex> lock(queue_mutex_);
+        for (const auto& entry : current_batch_) {
+            if (matches_filter(entry, params, &parser)) {
+                accumulate_entry(entry);
+            }
+        }
+    }
+
+    bool error_only = (params.level == "ERROR");
+    bool exact_level_error_query = false;
+    if (!params.query.empty()) {
+        std::string_view qv(params.query);
+        auto pipe_pos = qv.find('|');
+        if (pipe_pos != std::string_view::npos) qv = qv.substr(0, pipe_pos);
+        while (!qv.empty() && std::isspace(static_cast<unsigned char>(qv.front()))) qv.remove_prefix(1);
+        while (!qv.empty() && std::isspace(static_cast<unsigned char>(qv.back()))) qv.remove_suffix(1);
+        if (qv.size() == 11) {
+            std::string q_low(qv);
+            for (char& c : q_low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            if (q_low == "level:error") {
+                error_only = true;
+                exact_level_error_query = true;
+            }
+        }
+    }
+    const bool skip_parser_on_error_rows = exact_level_error_query &&
+        params.service.empty() && params.level.empty() &&
+        params.tenant.empty() && params.from_ts == 0 && params.to_ts == 0;
+
+    for (const auto& ch : candidate_chunks) {
+        if (auto cached = get_cached_chunk(ch.id)) {
+            if (error_only) {
+                for (uint32_t row_idx : cached->error_rows) {
+                    const auto& entry = cached->entries[row_idx];
+                    if (skip_parser_on_error_rows || matches_filter(entry, params, &parser)) {
+                        accumulate_entry(entry);
+                    }
+                }
+            } else {
+                for (const auto& entry : cached->entries) {
+                    if (matches_filter(entry, params, &parser)) {
+                        accumulate_entry(entry);
+                    }
+                }
+            }
+        } else {
+            auto chunk_matches = search_chunk_file(ch, params, &parser);
+            for (const auto& entry : chunk_matches) {
+                accumulate_entry(entry);
+            }
+        }
+    }
+
+    std::vector<std::pair<std::string, AggGroup>> sorted;
+    sorted.reserve(groups.size());
+    for (auto& kv : groups) {
+        sorted.emplace_back(kv.first, std::move(kv.second));
+    }
+    std::sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) {
+        return a.second.count > b.second.count;
+    });
+
+    size_t max_rows = (pipe.kind == PipeSpec::Kind::TOP) ? pipe.top_n : 100;
+    if (sorted.size() > max_rows) sorted.resize(max_rows);
+
+    nlohmann::json aggregations_json = nlohmann::json::array();
+    for (auto& [k, grp] : sorted) {
+        nlohmann::json row = {{"key", k}, {"count", grp.count}};
+        if (pipe.kind == PipeSpec::Kind::RATE) {
+            double sec = static_cast<double>(pipe.rate_window_ms) / 1000.0;
+            row["rate_per_sec"] = std::round((static_cast<double>(grp.count) / sec) * 100.0) / 100.0;
+        }
+        if (grp.metric_count > 0) {
+            row["avg"] = std::round((grp.sum / static_cast<double>(grp.metric_count)) * 100.0) / 100.0;
+            row["p50"] = std::round(grp.digest.quantile(0.50) * 100.0) / 100.0;
+            row["p95"] = std::round(grp.digest.quantile(0.95) * 100.0) / 100.0;
+            row["p99"] = std::round(grp.digest.quantile(0.99) * 100.0) / 100.0;
+        }
+        aggregations_json.push_back(std::move(row));
+    }
+
+    auto end_time = std::chrono::steady_clock::now();
+    double duration_ms = std::chrono::duration<double, std::milli>(end_time - start_time).count();
+    std::string pkind = (pipe.kind == PipeSpec::Kind::TOP) ? "top" :
+                        (pipe.kind == PipeSpec::Kind::RATE ? "rate" : "stats");
+
+    return nlohmann::json{
+        {"total_scanned_chunks", total_scanned},
+        {"matched_chunks", candidate_chunks.size()},
+        {"total_matched", total_matched},
+        {"duration_ms", duration_ms},
+        {"logs", nlohmann::json::array()},
+        {"pipe", {
+            {"kind", pkind},
+            {"group_by", pipe.group_by},
+            {"metric_field", pipe.metric_field}
+        }},
+        {"aggregations", std::move(aggregations_json)}
+    };
 }
 
 HistogramResult LogStorage::get_histogram(const SearchParams& params, int64_t step_seconds) {

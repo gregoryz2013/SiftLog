@@ -29,6 +29,89 @@ struct LogEntry {
         return lvl.empty() ? "INFO" : lvl;
     }
 
+    static bool from_ndjson_fast(std::string_view line, LogEntry& entry) noexcept {
+        // Fast zero-DOM parser for flat JSON log lines without nested objects/escapes
+        if (line.size() < 2 || line.front() != '{' || line.back() != '}') return false;
+        if (line.find('\\') != std::string_view::npos) return false;
+        if (line.find('{', 1) != std::string_view::npos) return false;
+
+        entry = LogEntry{};
+        size_t i = 1;
+        const size_t n = line.size() - 1;
+        auto skip_ws = [&]() {
+            while (i < n && (line[i] == ' ' || line[i] == '\t' || line[i] == '\r')) ++i;
+        };
+        auto read_str = [&](std::string_view& out) -> bool {
+            if (i >= n || line[i] != '"') return false;
+            size_t s = ++i;
+            while (i < n && line[i] != '"') ++i;
+            if (i >= n) return false;
+            out = line.substr(s, i - s);
+            ++i;
+            return true;
+        };
+
+        while (i < n) {
+            skip_ws();
+            if (i < n && line[i] == ',') { ++i; skip_ws(); }
+            if (i >= n) break;
+            std::string_view key;
+            if (!read_str(key)) return false;
+            skip_ws();
+            if (i >= n || line[i] != ':') return false;
+            ++i;
+            skip_ws();
+            if (i >= n) return false;
+
+            std::string_view val_sv;
+            bool is_str = false;
+            if (line[i] == '"') {
+                if (!read_str(val_sv)) return false;
+                is_str = true;
+            } else {
+                size_t s = i;
+                while (i < n && line[i] != ',' && line[i] != '}') ++i;
+                val_sv = line.substr(s, i - s);
+                while (!val_sv.empty() && val_sv.back() == ' ') val_sv.remove_suffix(1);
+            }
+
+            if (key == "timestamp" || key == "time" || key == "@timestamp") {
+                int64_t ts = 0;
+                bool ok = !val_sv.empty();
+                for (char c : val_sv) {
+                    if (c < '0' || c > '9') { ok = false; break; }
+                    ts = ts * 10 + (c - '0');
+                }
+                if (ok && ts > 0) {
+                    if (ts < 10000000000LL) ts *= 1000LL;
+                    entry.timestamp = ts;
+                } else {
+                    return false;
+                }
+            } else if (is_str && (key == "service" || key == "app")) {
+                entry.service.assign(val_sv);
+            } else if (is_str && (key == "level" || key == "lvl" || key == "severity")) {
+                entry.level = normalize_level(std::string(val_sv));
+            } else if (is_str && (key == "message" || key == "msg" || key == "log")) {
+                entry.message.assign(val_sv);
+            } else if (is_str && (key == "trace_id" || key == "traceId" || key == "request_id" || key == "requestId")) {
+                entry.trace_id.assign(val_sv);
+            } else if (is_str && key == "tenant") {
+                if (!val_sv.empty()) entry.tenant.assign(val_sv);
+            } else if (!is_str && key == "repeat_count") {
+                size_t rc = 0;
+                for (char c : val_sv) {
+                    if (c >= '0' && c <= '9') rc = rc * 10 + static_cast<size_t>(c - '0');
+                }
+                if (rc > 0) entry.repeat_count = rc;
+            }
+        }
+        if (entry.timestamp <= 0) entry.timestamp = now_ms();
+        if (entry.message.empty()) entry.message.assign(line);
+        entry.raw_json.assign(line);
+        return true;
+    }
+
     static LogEntry from_json(const nlohmann::json& j) {
         LogEntry entry;
 

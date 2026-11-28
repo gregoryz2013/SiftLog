@@ -236,10 +236,36 @@ std::string redact_numeric_pii(std::string_view input) {
 
 } // namespace
 
+static bool may_contain_pii(std::string_view s) noexcept {
+    const size_t n = s.size();
+    size_t digit_run = 0;
+    for (size_t i = 0; i < n; ++i) {
+        char c = s[i];
+        char lc = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+        if (lc == 'b' && i + 6 < n && match_ci_at(s, i, "bearer")) return true;
+        if (c == 'e' && i + 20 < n && s[i + 1] == 'y' && s[i + 2] == 'J') return true;
+        if (lc == 'p' && ((i + 4 <= n && match_ci_at(s, i, "pass")) || (i + 7 <= n && match_ci_at(s, i, "private")))) return true;
+        if (lc == 's' && i + 6 <= n && match_ci_at(s, i, "secret")) return true;
+        if (lc == 'k' && i + 3 <= n && match_ci_at(s, i, "key")) return true;
+        if (lc == 't' && i + 5 <= n && match_ci_at(s, i, "token")) return true;
+        if (is_digit_ascii(c)) {
+            ++digit_run;
+            if (digit_run >= 4) {
+                // Check for card/passport/snils separator or long digit run
+                if (digit_run >= 10) return true;
+                if (i + 1 < n && (s[i + 1] == '-' || s[i + 1] == ' ')) return true;
+            }
+        } else if (c != '-' && c != ' ') {
+            digit_run = 0;
+        }
+    }
+    return false;
+}
+
 PiiMasker::PiiMasker(bool enabled) : enabled_(enabled) {}
 
 std::string PiiMasker::mask_string(std::string_view input) const {
-    if (!enabled_ || input.size() < 8) {
+    if (!enabled_ || input.size() < 8 || !may_contain_pii(input)) {
         return std::string(input);
     }
 
@@ -255,10 +281,20 @@ std::string PiiMasker::mask_string(std::string_view input) const {
     return stage2;
 }
 
+bool PiiMasker::mask_in_place(std::string& s) const {
+    if (!enabled_ || s.size() < 8 || !may_contain_pii(s)) {
+        return false;
+    }
+    std::string res = mask_string(s);
+    if (res == s) return false;
+    s = std::move(res);
+    return true;
+}
+
 void PiiMasker::mask_entry(LogEntry& entry) const {
     if (!enabled_) return;
-    entry.message = mask_string(entry.message);
+    mask_in_place(entry.message);
     if (!entry.raw_json.empty()) {
-        entry.raw_json = mask_string(entry.raw_json);
+        mask_in_place(entry.raw_json);
     }
 }

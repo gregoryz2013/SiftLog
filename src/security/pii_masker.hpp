@@ -13,6 +13,7 @@ public:
     void set_enabled(bool enabled) noexcept { enabled_ = enabled; }
 
     std::string mask_string(std::string_view input) const;
+    bool mask_in_place(std::string& s) const;
     void mask_entry(LogEntry& entry) const;
 
 private:

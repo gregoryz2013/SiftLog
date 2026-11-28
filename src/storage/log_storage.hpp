@@ -19,6 +19,7 @@
 #include <memory>
 #include <list>
 #include <unordered_map>
+#include <fstream>
 
 struct SearchParams {
     std::string service;
@@ -97,6 +98,7 @@ public:
     void append(const LogEntry& entry);
     void append_batch(const std::vector<LogEntry>& entries);
     SearchResult search(const SearchParams& params);
+    nlohmann::json aggregate(const SearchParams& params, const LogSqlParser& parser);
     HistogramResult get_histogram(const SearchParams& params, int64_t step_seconds = 0);
     std::vector<LogEntry> get_trace(const std::string& trace_id, const std::string& tenant = "");
     std::shared_ptr<NoiseFilter> get_noise_filter() const { return noise_filter_; }
@@ -114,11 +116,18 @@ private:
     void load_existing_chunks();
     void recover_wal_file(const std::string& path);
 
+    struct CachedChunkData {
+        std::vector<LogEntry> entries;
+        std::unordered_map<uint64_t, std::vector<uint32_t>> trace_rows;
+        std::vector<uint32_t> error_rows;
+    };
+
     static std::string get_date_string(int64_t ts_ms);
     static bool matches_filter(const LogEntry& log, const SearchParams& params, const LogSqlParser* parser = nullptr);
+    static std::shared_ptr<const CachedChunkData> build_cached_chunk_data(std::vector<LogEntry> entries);
     std::vector<LogEntry> search_chunk_file(const ChunkMeta& meta, const SearchParams& params, const LogSqlParser* parser = nullptr);
-    std::shared_ptr<const std::vector<LogEntry>> get_cached_chunk(const std::string& chunk_id);
-    void put_cached_chunk(const std::string& chunk_id, std::shared_ptr<const std::vector<LogEntry>> entries, size_t approx_bytes);
+    std::shared_ptr<const CachedChunkData> get_cached_chunk(const std::string& chunk_id);
+    void put_cached_chunk(const std::string& chunk_id, std::shared_ptr<const CachedChunkData> data, size_t approx_bytes);
     void evict_cached_chunk(const std::string& chunk_id);
 
     std::string data_dir_;
@@ -132,6 +141,7 @@ private:
     std::mutex queue_mutex_;
     std::condition_variable cv_;
     std::vector<LogEntry> current_batch_;
+    std::ofstream wal_stream_;
     std::atomic<bool> running_{true};
     std::thread flusher_thread_;
 
@@ -148,7 +158,7 @@ private:
 
     struct CachedChunk {
         std::string id;
-        std::shared_ptr<const std::vector<LogEntry>> entries;
+        std::shared_ptr<const CachedChunkData> data;
         size_t bytes = 0;
     };
     size_t cache_budget_bytes_ = 0;
